@@ -50,17 +50,39 @@ export interface StoredComment {
   createdAt: string;
 }
 
+/**
+ * Link between a guest report and the account that later claims it.
+ * Only a hash of the token is stored, so the token itself cannot be read back.
+ */
+export interface StoredGuestClaim {
+  tokenHash: string;
+  /** ISO 8601 timestamp after which the token no longer works. */
+  expiresAt: string;
+  /** ISO 8601 timestamp, or `null` while the report is still unclaimed. A report can be claimed once. */
+  claimedAt: string | null;
+  claimedById: string | null;
+}
+
 export interface StoredReport {
   id: string;
   referenceNumber: string;
   title: string;
   description: string;
-  category: ReportCategory;
+  /** `null` until an administrator triages a Quick Report. */
+  category: ReportCategory | null;
   status: ReportStatus;
-  priority: ReportPriority;
+  /** `null` until an administrator triages a Quick Report. */
+  priority: ReportPriority | null;
   location: ReportLocation;
   attachments: ReportAttachment[];
-  reporterId: string;
+  /** The owner. `null` for a guest report nobody has claimed yet. */
+  reporterId: string | null;
+  /** True for a report sent as a guest. It stays anonymous for everyone but its owner, even after it is claimed. */
+  isAnonymous: boolean;
+  /** True once an administrator has confirmed the category and priority. */
+  isTriaged: boolean;
+  /** Set for guest reports only. */
+  claim: StoredGuestClaim | null;
   assigneeId: string | null;
   timeline: StoredTimelineEntry[];
   comments: StoredComment[];
@@ -126,6 +148,8 @@ interface ReportSeed {
   attachments?: ReportAttachment[];
   reporterId: string;
   assigneeId?: string;
+  /** Defaults to "triaged" for every report that has already left the Pending status. */
+  triaged?: boolean;
   timeline: TimelineDraft[];
   comments?: CommentDraft[];
 }
@@ -245,6 +269,9 @@ const buildReport = (seed: ReportSeed): StoredReport => {
     location: seed.location,
     attachments: seed.attachments ?? [],
     reporterId: seed.reporterId,
+    isAnonymous: false,
+    isTriaged: seed.triaged ?? status !== 'pending',
+    claim: null,
     assigneeId: seed.assigneeId ?? null,
     timeline,
     comments,
@@ -752,4 +779,4 @@ export const mockReports: StoredReport[] = [
       ),
     ],
   }),
-];
+];

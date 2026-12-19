@@ -15,14 +15,16 @@ import {
 import type { LucideIcon } from 'lucide-react';
 
 import Button from '../components/ui/Button';
-import { useCurrentUser } from '../context/useAuth';
+import { useAuth } from '../context/useAuth';
 import Input, { Textarea } from '../components/ui/Input';
 import PriorityBadge from '../components/ui/PriorityBadge';
+import RateLimitNotice from '../components/ui/RateLimitNotice';
 import Select from '../components/ui/Select';
 import type { SelectOption } from '../components/ui/Select';
 import StatusBadge from '../components/ui/StatusBadge';
 import {
   REPORT_VALIDATION,
+  createGuestReport,
   createReport,
   toServiceError,
   validateCreateReportInput,
@@ -30,6 +32,7 @@ import {
 import type {
   BuildingId,
   CreateReportInput,
+  GuestReportClaim,
   Report,
   ReportCategory,
   ReportImageInput,
@@ -53,6 +56,13 @@ export interface SubmitReportPageProps {
   onCancel: () => void;
   /** Called once after a report has been created (e.g. to refresh counters). */
   onSubmitted?: (report: Report) => void;
+  /**
+   * Set when a signed-out guest uses the form. The report is sent anonymously, the
+   * guest limit applies, and the success screen offers to sign in and track the report.
+   */
+  guestMode?: {
+    onSignInToTrack: (claim: GuestReportClaim) => void;
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -204,9 +214,10 @@ export default function SubmitReportPage({
   onViewReport,
   onCancel,
   onSubmitted,
+  guestMode,
 }: SubmitReportPageProps) {
   const fileInputId = useId();
-    const user = useCurrentUser();
+  const { user } = useAuth();
   const formRef = useRef<HTMLFormElement>(null);
   const successHeadingRef = useRef<HTMLHeadingElement>(null);
   const nextImageId = useRef(0);
@@ -222,6 +233,9 @@ export default function SubmitReportPage({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [focusRequest, setFocusRequest] = useState(0);
   const [submittedReport, setSubmittedReport] = useState<Report | null>(null);
+  /** Guests only. Kept in memory so it is never written anywhere the guest did not choose. */
+  const [guestClaimToken, setGuestClaimToken] = useState<string | null>(null);
+  const [rateLimitUntil, setRateLimitUntil] = useState<number | null>(null);
 
   /* Release preview object URLs when the page is left. */
   const imagesRef = useRef<ReportImageInput[]>([]);
@@ -371,17 +385,35 @@ export default function SubmitReportPage({
 
     setIsSubmitting(true);
     try {
-      const report = await createReport(user, toCreateReportInput(values, images));
+      const input = toCreateReportInput(values, images);
+      let report: Report;
+
+      if (guestMode) {
+        const result = await createGuestReport(input);
+        report = result.report;
+        setGuestClaimToken(result.claimToken);
+      } else if (user !== null) {
+        report = await createReport(user, input);
+      } else {
+        return;
+      }
 
       images.forEach((image) => URL.revokeObjectURL(image.previewUrl));
       setImages([]);
+      setRateLimitUntil(null);
       setSubmittedReport(report);
       onSubmitted?.(report);
     } catch (error) {
       const serviceError = toServiceError(error);
-      setServerErrors(serviceError.fieldErrors ?? {});
-      setFormError(serviceError.message);
-      setFocusRequest((count) => count + 1);
+
+      if (serviceError.code === 'RATE_LIMITED') {
+        /* Everything the guest typed stays in the form so they can retry. */
+        setRateLimitUntil(Date.now() + (serviceError.retryAfterSeconds ?? 60) * 1000);
+      } else {
+        setServerErrors(serviceError.fieldErrors ?? {});
+        setFormError(serviceError.message);
+        setFocusRequest((count) => count + 1);
+      }
     } finally {
       setIsSubmitting(false);
     }
@@ -397,6 +429,8 @@ export default function SubmitReportPage({
     setFormError(null);
     setUploadError(null);
     setSubmittedReport(null);
+    setGuestClaimToken(null);
+    setRateLimitUntil(null);
   };
 
   /* --------------------------- Success view ----------------------- */
@@ -416,8 +450,9 @@ export default function SubmitReportPage({
           Report submitted
         </h2>
         <p role="status" className="mt-2 text-sm text-slate-600">
-          Thank you. Your report was received and the maintenance team will review it. Keep the
-          reference number below to follow its progress.
+          {guestMode
+            ? 'Thank you. Your report was received anonymously and goes to the facilities team. Keep the reference number below.'
+            : 'Thank you. Your report was received and the maintenance team will review it. Keep the reference number below to follow its progress.'}
         </p>
 
         <dl className="mt-6 space-y-3 rounded-lg bg-slate-50 p-4 text-left text-sm">
@@ -431,12 +466,14 @@ export default function SubmitReportPage({
             <dt className="shrink-0 text-slate-600">Title</dt>
             <dd className="text-right font-medium text-slate-900">{submittedReport.title}</dd>
           </div>
-          <div className="flex items-center justify-between gap-4">
-            <dt className="text-slate-600">Priority</dt>
-            <dd>
-              <PriorityBadge priority={submittedReport.priority} size="sm" />
-            </dd>
-          </div>
+          {submittedReport.priority !== null && (
+            <div className="flex items-center justify-between gap-4">
+              <dt className="text-slate-600">Priority</dt>
+              <dd>
+                <PriorityBadge priority={submittedReport.priority} size="sm" />
+              </dd>
+            </div>
+          )}
           <div className="flex items-center justify-between gap-4">
             <dt className="text-slate-600">Status</dt>
             <dd>
@@ -445,13 +482,34 @@ export default function SubmitReportPage({
           </div>
         </dl>
 
+        {guestMode && guestClaimToken !== null && (
+          <p className="mt-4 text-xs text-slate-600">
+            Because you sent this report as a guest, it cannot be opened later without an account.
+            Sign in within 24 hours to find it under My reports.
+          </p>
+        )}
+
         <div className="mt-8 flex flex-col gap-3 sm:flex-row sm:justify-center">
-          <Button onClick={() => onViewReport(submittedReport.id)}>View report</Button>
+          {guestMode && guestClaimToken !== null ? (
+            <Button
+              onClick={() =>
+                guestMode.onSignInToTrack({
+                  reportId: submittedReport.id,
+                  referenceNumber: submittedReport.referenceNumber,
+                  token: guestClaimToken,
+                })
+              }
+            >
+              Sign in to track this report
+            </Button>
+          ) : (
+            <Button onClick={() => onViewReport(submittedReport.id)}>View report</Button>
+          )}
           <Button variant="outline" onClick={resetForm}>
             Submit another report
           </Button>
           <Button variant="ghost" onClick={onCancel}>
-            Back to dashboard
+            {guestMode ? 'Back to home' : 'Back to dashboard'}
           </Button>
         </div>
       </div>
@@ -484,6 +542,19 @@ export default function SubmitReportPage({
         className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm lg:col-span-2"
       >
         <fieldset disabled={isSubmitting} className="m-0 min-w-0 border-0 p-0">
+          {guestMode && (
+            <p className="mx-5 mt-5 rounded-lg bg-slate-50 p-4 text-sm text-slate-600 sm:mx-6">
+              You are reporting as a guest. Your report is anonymous. After you send it, you can
+              sign in to track it.
+            </p>
+          )}
+
+          {rateLimitUntil !== null && (
+            <div className="mx-5 mt-5 sm:mx-6">
+              <RateLimitNotice until={rateLimitUntil} />
+            </div>
+          )}
+
           {formError && (
             <div
               role="alert"
@@ -744,4 +815,4 @@ export default function SubmitReportPage({
       </aside>
     </div>
   );
-}
+}

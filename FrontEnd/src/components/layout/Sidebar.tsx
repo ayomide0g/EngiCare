@@ -4,6 +4,7 @@ import {
   ClipboardList,
   FilePlus,
   LayoutDashboard,
+  ListChecks,
   LogOut,
   Newspaper,
   X,
@@ -12,9 +13,10 @@ import type { LucideIcon } from 'lucide-react';
 
 import { USER_ROLE_LABELS } from '../../types/auth.types';
 import type { ReportUser } from '../../types/report.types';
+import { canTriageReports } from '../../types/report.types';
 
 /** Pages reachable from the sidebar. App.tsx uses the same keys for navigation. */
-export type NavKey = 'dashboard' | 'submit' | 'mine' | 'feed';
+export type NavKey = 'dashboard' | 'submit' | 'mine' | 'feed' | 'triage';
 
 export interface SidebarProps {
   activeItem: NavKey;
@@ -36,7 +38,8 @@ interface NavItemConfig {
   /** Label used for facilities managers, when different. */
   adminLabel?: string;
   icon: LucideIcon;
-  audience: 'all' | 'user';
+  /** "admin" items are only for administrators, not for technicians. */
+  audience: 'all' | 'user' | 'admin';
 }
 
 const NAV_ITEMS: readonly NavItemConfig[] = [
@@ -50,6 +53,7 @@ const NAV_ITEMS: readonly NavItemConfig[] = [
     icon: Newspaper,
     audience: 'all',
   },
+  { key: 'triage', label: 'Triage queue', icon: ListChecks, audience: 'admin' },
 ];
 
 const getInitials = (fullName: string): string => {
@@ -89,7 +93,10 @@ export default function Sidebar({
     onClose();
   };
 
-  const visibleItems = NAV_ITEMS.filter((item) => item.audience === 'all' || !isAdmin);
+  const visibleItems = NAV_ITEMS.filter((item) => {
+    if (item.audience === 'admin') return canTriageReports(user);
+    return item.audience === 'all' || !isAdmin;
+  });
 
   const asideClasses = [
     'fixed inset-y-0 left-0 z-50 flex w-64 flex-col bg-[#0f172a]',
@@ -206,4 +213,4 @@ export default function Sidebar({
       </aside>
     </>
   );
-}
+}

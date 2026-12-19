@@ -33,6 +33,10 @@ import { LOGIN_PORTALS, PORTAL_LABELS, isLoginPortal } from '../types/auth.types
 export interface LoginPageProps {
   /** Opens the registration page. */
   onRegister: () => void;
+  /** Opens the guest page, where reports can be sent without an account. */
+  onContinueAsGuest?: () => void;
+  /** Explains why the visitor is asked to sign in (for example to track a guest report). */
+  trackNotice?: string | null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -78,7 +82,7 @@ interface FocusRequest {
 /* Page                                                                */
 /* ------------------------------------------------------------------ */
 
-export default function LoginPage({ onRegister }: LoginPageProps) {
+export default function LoginPage({ onRegister, onContinueAsGuest, trackNotice }: LoginPageProps) {
   const { login, sessionExpired, dismissSessionExpired } = useAuth();
 
   const passwordId = useId();
@@ -262,6 +266,16 @@ export default function LoginPage({ onRegister }: LoginPageProps) {
             </div>
           )}
 
+          {trackNotice && (
+            <div
+              role="status"
+              className="mt-6 flex items-start gap-3 rounded-lg border border-[#2563eb]/30 bg-[#dbeafe] p-3"
+            >
+              <CircleCheck className="mt-0.5 shrink-0 text-[#2563eb]" size={18} aria-hidden="true" />
+              <p className="text-sm font-medium text-[#1e40af]">{trackNotice}</p>
+            </div>
+          )}
+
           <div className="mt-6 rounded-lg border border-dashed border-slate-300 bg-slate-50 p-3">
             <p className="text-center text-xs font-medium text-slate-600">Quick demo access</p>
             <div className="mt-2 grid grid-cols-2 gap-2">
@@ -421,6 +435,24 @@ export default function LoginPage({ onRegister }: LoginPageProps) {
               Register here
             </button>
           </p>
+
+          {onContinueAsGuest && (
+            <div className="mt-5 border-t border-slate-200 pt-5">
+              <Button
+                variant="outline"
+                size="lg"
+                fullWidth
+                onClick={onContinueAsGuest}
+                disabled={isSubmitting}
+                leftIcon={<UserRound size={18} aria-hidden="true" />}
+              >
+                Continue as guest
+              </Button>
+              <p className="mt-2 text-center text-xs text-slate-600">
+                Report an issue without an account. Guest reports are anonymous.
+              </p>
+            </div>
+          )}
         </div>
 
         <p className="mt-6 text-center text-xs text-slate-400">
@@ -429,4 +461,4 @@ export default function LoginPage({ onRegister }: LoginPageProps) {
       </div>
     </main>
   );
-}
+}

@@ -10,9 +10,12 @@ import {
   Search,
   TriangleAlert,
   Wrench,
+  Zap,
 } from 'lucide-react';
 
 import Button from '../components/ui/Button';
+import QuickReportModal from '../components/ui/QuickReportModal';
+import RecentlyResolved from '../components/ui/RecentlyResolved';
 import ReportCard, { ReportCardSkeleton } from '../components/ui/ReportCard';
 import StatCard from '../components/ui/StatCard';
 import { useAuth, useCurrentUser } from '../context/useAuth';
@@ -25,6 +28,8 @@ export interface DashboardPageProps {
   /** Opens a list page ("mine" or "all") with an optional filter already applied. */
   onViewList: (scope: ReportScope, preset?: ReportListPreset) => void;
   onNewReport: () => void;
+  /** Called after a Quick Report was created (e.g. to refresh counters). */
+  onReportCreated?: () => void;
 }
 
 const formatAverage = (hours: number | null): string | undefined => {
@@ -34,7 +39,12 @@ const formatAverage = (hours: number | null): string | undefined => {
   return `Avg. ${Math.round((hours / 24) * 10) / 10} days per report`;
 };
 
-export default function DashboardPage({ onViewReport, onViewList, onNewReport }: DashboardPageProps) {
+export default function DashboardPage({
+  onViewReport,
+  onViewList,
+  onNewReport,
+  onReportCreated,
+}: DashboardPageProps) {
   const user = useCurrentUser();
   const { isAdmin } = useAuth();
   const scope: ReportScope = isAdmin ? 'all' : 'mine';
@@ -45,6 +55,7 @@ export default function DashboardPage({ onViewReport, onViewList, onNewReport }:
   const [isLoading, setIsLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+  const [isQuickReportOpen, setIsQuickReportOpen] = useState(false);
 
   useEffect(() => {
     let isCancelled = false;
@@ -229,6 +240,34 @@ export default function DashboardPage({ onViewReport, onViewList, onNewReport }:
         )}
       </section>
 
+      {!isAdmin && (
+        <section
+          aria-labelledby="quick-report-heading"
+          className="flex flex-col gap-4 rounded-xl border border-slate-200 bg-white p-5 shadow-sm sm:flex-row sm:items-center sm:justify-between sm:p-6"
+        >
+          <div className="flex items-start gap-3">
+            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-[#dbeafe]">
+              <Zap className="text-[#2563eb]" size={20} aria-hidden="true" />
+            </span>
+            <div>
+              <h2 id="quick-report-heading" className="text-base font-semibold text-slate-900">
+                Spotted a problem?
+              </h2>
+              <p className="mt-0.5 text-sm text-slate-600">
+                Tell us what is wrong and where it is. An administrator adds the rest.
+              </p>
+            </div>
+          </div>
+          <Button
+            className="shrink-0"
+            onClick={() => setIsQuickReportOpen(true)}
+            leftIcon={<Zap size={16} aria-hidden="true" />}
+          >
+            Quick Report
+          </Button>
+        </section>
+      )}
+
       <section aria-labelledby="dashboard-recent-heading">
         <div className="mb-4 flex items-center justify-between gap-3">
           <h2 id="dashboard-recent-heading" className="text-lg font-semibold text-slate-900">
@@ -287,6 +326,19 @@ export default function DashboardPage({ onViewReport, onViewList, onNewReport }:
           </div>
         )}
       </section>
+
+      {!isAdmin && <RecentlyResolved />}
+
+      <QuickReportModal
+        isOpen={isQuickReportOpen}
+        onClose={() => setIsQuickReportOpen(false)}
+        isGuest={false}
+        onViewReport={onViewReport}
+        onSubmitted={() => {
+          setReloadKey((key) => key + 1);
+          onReportCreated?.();
+        }}
+      />
     </div>
   );
-}
+}

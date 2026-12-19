@@ -62,8 +62,12 @@ export const STATUS_TRANSITIONS: Record<ReportStatus, readonly ReportStatus[]> =
   rejected: ['under_review'],
 };
 
-/** Moving a report to one of these statuses requires a written reason. */
-export const STATUSES_REQUIRING_NOTE: readonly ReportStatus[] = ['rejected'];
+/**
+ * Moving a report to one of these statuses requires a written note:
+ *  - resolved  the resolution note, shown to the reporter in the timeline
+ *  - rejected  the reason the report was closed without a repair
+ */
+export const STATUSES_REQUIRING_NOTE: readonly ReportStatus[] = ['resolved', 'rejected'];
 
 /* ------------------------------------------------------------------ */
 /* Priorities, categories, buildings                                   */
@@ -114,6 +118,7 @@ export const BUILDING_IDS = [
   'mechanical',
   'electrical',
   'computer',
+  'software',
   'chemical',
   'labs',
   'library',
@@ -126,6 +131,7 @@ export const BUILDING_LABELS: Record<BuildingId, string> = {
   mechanical: 'Mechanical Engineering Building',
   electrical: 'Electrical Engineering Building',
   computer: 'Computer Engineering Building',
+  software: 'Software Engineering Building', 
   chemical: 'Chemical Engineering Building',
   labs: 'Central Laboratories',
   library: 'Engineering Library',
@@ -153,6 +159,9 @@ export const MANAGER_ROLES: readonly ReportUserRole[] = ['technician', 'admin'];
 export const canManageReports = (user: Pick<ReportUser, 'role'>): boolean =>
   MANAGER_ROLES.includes(user.role);
 
+/** Only administrators triage new reports (technicians can manage reports but not triage them). */
+export const canTriageReports = (user: Pick<ReportUser, 'role'>): boolean => user.role === 'admin';
+
 /** The person asking for data. The service decides what they are allowed to see. */
 export type ReportViewer = Pick<ReportUser, 'id' | 'fullName' | 'email' | 'role'>;
 
@@ -171,6 +180,8 @@ export interface ReportPerson {
   email: string | null;
   /** True when `displayName` is a masked label rather than a real name. */
   isMasked: boolean;
+  /** True for a report sent without an account. The role is a placeholder and must not be shown. */
+  isAnonymous?: boolean;
 }
 
 /** Technician offered in the "assign to" list. */
@@ -180,14 +191,32 @@ export type AssigneeOption = Pick<ReportUser, 'id' | 'fullName' | 'role'>;
 /* Core entities                                                       */
 /* ------------------------------------------------------------------ */
 
-/** Physical location of the issue inside the faculty. */
-export interface ReportLocation {
+/** Structured location entered in the full report form. */
+export interface StructuredLocation {
   buildingId: BuildingId;
   /** Floor number; 0 = ground floor, negative values = basement. */
   floor: number;
   /** Room / hall / lab identifier, e.g. "B-204". */
   room: string;
 }
+
+/**
+ * Physical location of the issue inside the faculty.
+ * A Quick Report only has free text, which is kept in `room`, so `buildingId`
+ * and `floor` are `null` until someone fills them in.
+ */
+export interface ReportLocation {
+  buildingId: BuildingId | null;
+  floor: number | null;
+  /** Room / hall / lab identifier, e.g. "B-204", or the free text of a Quick Report. */
+  room: string;
+}
+
+/** Location text for cards and details, e.g. "Main Engineering Building - B-204". */
+export const formatLocationLabel = (location: ReportLocation): string =>
+  location.buildingId === null
+    ? location.room
+    : `${BUILDING_LABELS[location.buildingId]} - ${location.room}`;
 
 /** Image (or file) attached to a report. */
 export interface ReportAttachment {
@@ -205,7 +234,7 @@ export interface ReportAttachment {
 /** A single event in the maintenance history of a report. */
 export interface ReportTimelineEntry {
   id: string;
-  type: 'created' | 'status_changed' | 'assigned' | 'resolved' | 'rejected';
+  type: 'created' | 'status_changed' | 'assigned' | 'triaged' | 'resolved' | 'rejected';
   /** Short heading, e.g. "Ticket submitted" or "Status updated to: Resolved". */
   title: string;
   /** One-sentence description of the event. */
@@ -235,12 +264,17 @@ export interface Report {
   referenceNumber: string;
   title: string;
   description: string;
-  category: ReportCategory;
+  /** `null` for a Quick Report until an administrator triages it. */
+  category: ReportCategory | null;
   status: ReportStatus;
-  priority: ReportPriority;
+  /** `null` for a Quick Report until an administrator triages it. */
+  priority: ReportPriority | null;
   location: ReportLocation;
   attachments: ReportAttachment[];
-  /** Masked for viewers who are neither the owner nor a facilities manager. */
+  /**
+   * Masked for viewers who are neither the owner nor a facilities manager.
+   * Reports sent as a guest always show an anonymous reporter (the owner still sees "You").
+   */
   reporter: ReportPerson;
   /** Technician / staff member handling the report, if assigned. */
   assignee: ReportPerson | null;
@@ -250,6 +284,10 @@ export interface Report {
   comments: ReportComment[];
   /** Why the report was rejected. `null` unless the status is "rejected". */
   rejectionReason: string | null;
+  /** What was done to fix the issue. `null` unless the status is "resolved" and a note was written. */
+  resolutionNote: string | null;
+  /** True once an administrator has confirmed the category and priority. */
+  isTriaged: boolean;
   /** True when the viewer is the person who submitted the report. */
   isOwnReport: boolean;
   /** ISO 8601 timestamps. */
@@ -277,8 +315,57 @@ export interface CreateReportInput {
   description: string;
   category: ReportCategory;
   priority: ReportPriority;
-  location: ReportLocation;
+  location: StructuredLocation;
   images: ReportImageInput[];
+}
+
+/** Payload of the Quick Report form: two short free-text answers. */
+export interface QuickReportInput {
+  /** What is wrong. */
+  whatsWrong: string;
+  /** Where it is, in the reporter's own words. */
+  where: string;
+}
+
+/**
+ * What a signed-out guest receives after sending a report. The claim token lets the
+ * guest sign in afterwards and link that one report to their account. It is shown
+ * only once, is never part of the report, and must be kept in memory only.
+ */
+export interface GuestSubmissionResult {
+  report: Report;
+  claimToken: string;
+}
+
+/** What the sign-in flow needs to link a guest report to the account that signs in. */
+export interface GuestReportClaim {
+  reportId: string;
+  referenceNumber: string;
+  token: string;
+}
+
+/** Payload for linking a guest report to the signed-in account. */
+export interface ClaimGuestReportInput {
+  reportId: string;
+  token: string;
+}
+
+/** Payload for triaging a report (administrators only). */
+export interface TriageReportInput {
+  reportId: string;
+  category: ReportCategory;
+  priority: ReportPriority;
+  /** Technician to assign. `null` leaves the report unassigned. */
+  assigneeId: string | null;
+}
+
+/** A resolved issue as shown to the public. It never contains private details. */
+export interface PublicResolvedIssue {
+  id: string;
+  /** A short sentence that is safe to publish. */
+  summary: string;
+  /** ISO 8601 timestamp. */
+  resolvedAt: string;
 }
 
 /** Payload for changing the status of an existing report (managers only). */
@@ -322,6 +409,8 @@ export interface ReportFilters {
   priority?: ReportPriority | 'all';
   category?: ReportCategory | 'all';
   buildingId?: BuildingId | 'all';
+  /** "untriaged" lists the triage queue. Administrators only. */
+  triage?: 'all' | 'untriaged';
   sortBy?: ReportSortField;
   sortDirection?: SortDirection;
   /** 1-based page index. */
@@ -360,8 +449,10 @@ export interface ReportStats {
 
 /** Normalized error shape thrown by the service layer. */
 export interface ServiceError {
-  code: 'NOT_FOUND' | 'FORBIDDEN' | 'VALIDATION_ERROR' | 'NETWORK_ERROR' | 'UNKNOWN';
+  code: 'NOT_FOUND' | 'FORBIDDEN' | 'VALIDATION_ERROR' | 'RATE_LIMITED' | 'NETWORK_ERROR' | 'UNKNOWN';
   message: string;
+  /** Seconds to wait before trying again. Set for `RATE_LIMITED`. */
+  retryAfterSeconds?: number;
   /** Per-field messages for validation errors. */
   fieldErrors?: Partial<Record<string, string>>;
 }

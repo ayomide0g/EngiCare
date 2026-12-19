@@ -8,6 +8,7 @@ import {
   CircleX,
   FilePlus,
   Folder,
+  ListChecks,
   MapPin,
   RefreshCw,
   TriangleAlert,
@@ -55,6 +56,7 @@ import {
   STATUS_TRANSITIONS,
   STATUSES_REQUIRING_NOTE,
   canManageReports,
+  formatLocationLabel,
   isReportStatus,
 } from '../types/report.types';
 
@@ -82,7 +84,8 @@ const dateTimeFormatter = new Intl.DateTimeFormat('en-GB', {
 
 const formatDateTime = (iso: string): string => dateTimeFormatter.format(new Date(iso));
 
-const formatFloor = (floor: number): string => {
+const formatFloor = (floor: number | null): string => {
+  if (floor === null) return 'Not specified';
   if (floor === 0) return 'Ground floor';
   if (floor < 0) return `Basement ${Math.abs(floor)}`;
   return `Floor ${floor}`;
@@ -198,7 +201,7 @@ function PersonBlock({ heading, person, isSelf, emptyText }: PersonBlockProps) {
               {isSelf ? `${person.displayName} (you)` : person.displayName}
             </p>
             <p className="truncate text-xs text-slate-600">
-              {USER_ROLE_LABELS[person.role]}
+              {person.isAnonymous ? 'Guest report' : USER_ROLE_LABELS[person.role]}
               {person.email ? ` · ${person.email}` : ''}
             </p>
           </div>
@@ -277,6 +280,7 @@ interface TimelineStyle {
 const TIMELINE_STYLES: Record<ReportTimelineEntry['type'], TimelineStyle> = {
   created: { icon: FilePlus, tile: 'bg-slate-100', iconClass: 'text-[#1e293b]' },
   assigned: { icon: UserCheck, tile: 'bg-[#dbeafe]', iconClass: 'text-[#2563eb]' },
+  triaged: { icon: ListChecks, tile: 'bg-[#e0e7ff]', iconClass: 'text-[#4f46e5]' },
   status_changed: { icon: RefreshCw, tile: 'bg-[#dbeafe]', iconClass: 'text-[#2563eb]' },
   resolved: { icon: CircleCheck, tile: 'bg-[#dcfce7]', iconClass: 'text-[#16a34a]' },
   rejected: { icon: CircleX, tile: 'bg-[#e2e8f0]', iconClass: 'text-[#475569]' },
@@ -493,6 +497,18 @@ export default function ReportDetailsPage({
 
   const allowedStatuses = STATUS_TRANSITIONS[report.status];
   const noteRequired = STATUSES_REQUIRING_NOTE.includes(newStatus);
+  const isResolving = newStatus === 'resolved';
+  const noteLabel = isResolving ? 'Resolution note' : noteRequired ? 'Reason' : 'Note';
+  const notePlaceholder = isResolving
+    ? 'Describe what was done to fix the issue'
+    : noteRequired
+      ? 'Explain why this report is being rejected'
+      : 'Add a short update for the reporter';
+  const noteHint = isResolving
+    ? 'Required. The reporter will see this note in the timeline.'
+    : noteRequired
+      ? undefined
+      : 'Optional. It will appear in the maintenance timeline.';
 
   const statusOptions: SelectOption[] = allowedStatuses.map((value) => ({
     value,
@@ -518,7 +534,11 @@ export default function ReportDetailsPage({
 
     const trimmedNote = note.trim();
     if (noteRequired && trimmedNote.length === 0) {
-      setNoteError('Write the reason so the reporter understands the decision.');
+      setNoteError(
+        newStatus === 'resolved'
+          ? 'Write a short note about what was done, so the reporter knows how it was fixed.'
+          : 'Write the reason so the reporter understands the decision.',
+      );
       return;
     }
 
@@ -616,7 +636,13 @@ export default function ReportDetailsPage({
                 <span className="font-mono text-sm text-slate-600">{report.referenceNumber}</span>
                 <StatusBadge status={report.status} />
               </div>
-              <PriorityBadge priority={report.priority} />
+              {report.priority === null ? (
+                <span className="inline-flex items-center rounded-full border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-600">
+                  Awaiting triage
+                </span>
+              ) : (
+                <PriorityBadge priority={report.priority} />
+              )}
             </div>
 
             <h2 id="report-title" className="mt-4 text-2xl font-semibold text-slate-900">
@@ -625,10 +651,10 @@ export default function ReportDetailsPage({
 
             <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
               <MetaItem icon={Folder} label="Category">
-                {CATEGORY_LABELS[report.category]}
+                {report.category === null ? 'Not categorized yet' : CATEGORY_LABELS[report.category]}
               </MetaItem>
               <MetaItem icon={MapPin} label="Location">
-                {BUILDING_LABELS[report.location.buildingId]} - {report.location.room}
+                {formatLocationLabel(report.location)}
               </MetaItem>
               <MetaItem icon={UserRound} label="Submitted by">
                 {reporterText}
@@ -653,7 +679,21 @@ export default function ReportDetailsPage({
                   </div>
                 </div>
               ) : (
-                <StatusProgress status={report.status} />
+                <>
+                  <StatusProgress status={report.status} />
+                  {report.resolutionNote !== null && (
+                    <div
+                      role="status"
+                      className="mt-6 flex items-start gap-3 rounded-lg border border-[#16a34a]/30 bg-[#dcfce7] p-4"
+                    >
+                      <CircleCheck className="mt-0.5 shrink-0 text-[#16a34a]" size={20} aria-hidden="true" />
+                      <div>
+                        <p className="text-sm font-semibold text-[#166534]">Resolution note</p>
+                        <p className="mt-1 break-words text-sm text-[#166534]">{report.resolutionNote}</p>
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
             </div>
           </section>
@@ -771,8 +811,14 @@ export default function ReportDetailsPage({
           <Card title="Report details" headingId="report-details-heading">
             <dl className="-my-3 divide-y divide-slate-200">
               <DetailRow label="Reference">{report.referenceNumber}</DetailRow>
-              <DetailRow label="Category">{CATEGORY_LABELS[report.category]}</DetailRow>
-              <DetailRow label="Building">{BUILDING_LABELS[report.location.buildingId]}</DetailRow>
+              <DetailRow label="Category">
+                {report.category === null ? 'Not categorized yet' : CATEGORY_LABELS[report.category]}
+              </DetailRow>
+              <DetailRow label="Building">
+                {report.location.buildingId === null
+                  ? 'Not specified'
+                  : BUILDING_LABELS[report.location.buildingId]}
+              </DetailRow>
               <DetailRow label="Floor">{formatFloor(report.location.floor)}</DetailRow>
               <DetailRow label="Room">{report.location.room}</DetailRow>
               <DetailRow label="Submitted">{formatDateTime(report.createdAt)}</DetailRow>
@@ -883,17 +929,13 @@ export default function ReportDetailsPage({
           />
 
           <Textarea
-            label={noteRequired ? 'Reason' : 'Note'}
+            label={noteLabel}
             required={noteRequired}
             rows={3}
             showCount
             maxLength={REPORT_VALIDATION.NOTE_MAX_LENGTH}
-            placeholder={
-              noteRequired
-                ? 'Explain why this report is being rejected'
-                : 'Add a short update for the reporter'
-            }
-            hint={noteRequired ? undefined : 'Optional. It will appear in the maintenance timeline.'}
+            placeholder={notePlaceholder}
+            hint={noteHint}
             value={note}
             disabled={isUpdating}
             onChange={(event) => {
@@ -906,4 +948,4 @@ export default function ReportDetailsPage({
       </Modal>
     </div>
   );
-}
+}

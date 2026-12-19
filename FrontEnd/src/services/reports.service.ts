@@ -10,7 +10,10 @@
  *    reporter is masked (for example "Student (*82)") unless the viewer
  *    owns the report or is a facilities manager (technician / admin);
  *  - only the owner of a report and facilities managers can comment on it;
- *  - only facilities managers can change a status or assign a technician.
+ *  - only facilities managers can change a status or assign a technician;
+ *  - only administrators can triage a report;
+ *  - a report sent as a guest stays anonymous for everyone but its owner, and
+ *    guest submissions are rate limited.
  *
  * A real backend must enforce the same rules on the SERVER. The UI hides
  * actions the user cannot perform, but hiding a button is not security.
@@ -20,14 +23,23 @@
  */
 
 import { mockReports, mockUsers } from '../data/mockReports';
-import type { StoredComment, StoredReport, StoredTimelineEntry } from '../data/mockReports';
+import type {
+  StoredComment,
+  StoredGuestClaim,
+  StoredReport,
+  StoredTimelineEntry,
+} from '../data/mockReports';
 import { USER_ROLE_LABELS } from '../types/auth.types';
 import type {
   AddCommentInput,
   AssigneeOption,
   AssignReportInput,
+  ClaimGuestReportInput,
   CreateReportInput,
+  GuestSubmissionResult,
   PaginatedResponse,
+  PublicResolvedIssue,
+  QuickReportInput,
   Report,
   ReportAttachment,
   ReportComment,
@@ -42,15 +54,19 @@ import type {
   ReportUser,
   ReportViewer,
   ServiceError,
+  TriageReportInput,
   UpdateReportStatusInput,
 } from '../types/report.types';
 import {
   BUILDING_LABELS,
+  CATEGORY_LABELS,
+  PRIORITY_LABELS,
   STATUS_DESCRIPTIONS,
   STATUS_LABELS,
   STATUS_TRANSITIONS,
   STATUSES_REQUIRING_NOTE,
   canManageReports,
+  canTriageReports,
   isBuildingId,
   isOpenStatus,
   isReportCategory,
@@ -74,7 +90,35 @@ export const REPORT_VALIDATION = {
   MAX_IMAGE_SIZE_BYTES: 5 * 1024 * 1024,
   NOTE_MAX_LENGTH: 300,
   COMMENT_MAX_LENGTH: 500,
+  QUICK_WHAT_MIN_LENGTH: 10,
+  QUICK_WHAT_MAX_LENGTH: 300,
+  QUICK_WHERE_MIN_LENGTH: 3,
+  QUICK_WHERE_MAX_LENGTH: 100,
 } as const;
+
+/**
+ * Guest rate limit. A guest may send at most `MAX_SUBMISSIONS` reports (full or
+ * quick) in any `WINDOW_MS` period. The mock keeps the counter in memory; a real
+ * backend needs shared storage when it runs on more than one instance.
+ */
+export const GUEST_LIMIT = {
+  MAX_SUBMISSIONS: 3,
+  WINDOW_MS: 5 * 60 * 1000,
+} as const;
+
+/** A guest can link a report to an account for this long after sending it. */
+const GUEST_CLAIM_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** Actor id used in the timeline for an event caused by a signed-out guest. */
+const GUEST_ACTOR_ID = 'guest';
+
+/** The viewer used for reports that a guest has just sent. It never owns anything. */
+const GUEST_VIEWER: ReportViewer = {
+  id: 'guest-viewer',
+  fullName: 'Guest',
+  email: '',
+  role: 'student',
+};
 
 /* ------------------------------------------------------------------ */
 /* Internal state & helpers                                            */
@@ -161,6 +205,72 @@ const assertManager = (viewer: ReportViewer): void => {
   if (!canManageReports(viewer)) throw forbiddenError();
 };
 
+const assertAdmin = (viewer: ReportViewer): void => {
+  if (!canTriageReports(viewer)) throw forbiddenError('Only administrators can triage reports.');
+};
+
+/* ------------------------------------------------------------------ */
+/* Guest rate limit and claim tokens                                   */
+/* ------------------------------------------------------------------ */
+
+let guestSubmissionTimes: number[] = [];
+
+const formatWait = (seconds: number): string => {
+  if (seconds < 60) return `${seconds} seconds`;
+  const minutes = Math.floor(seconds / 60);
+  const rest = seconds % 60;
+  return rest === 0 ? `${minutes} min` : `${minutes} min ${rest} s`;
+};
+
+/** Throws RATE_LIMITED when the guest already sent the allowed number of reports in the window. */
+const assertGuestWithinLimit = (): void => {
+  const now = Date.now();
+  guestSubmissionTimes = guestSubmissionTimes.filter((time) => now - time < GUEST_LIMIT.WINDOW_MS);
+
+  if (guestSubmissionTimes.length < GUEST_LIMIT.MAX_SUBMISSIONS) return;
+
+  const retryAfterSeconds = Math.max(
+    1,
+    Math.ceil((guestSubmissionTimes[0] + GUEST_LIMIT.WINDOW_MS - now) / 1000),
+  );
+
+  throw {
+    ...createServiceError(
+      'RATE_LIMITED',
+      `Too many reports in a short time. Please wait ${formatWait(retryAfterSeconds)} before sending another one.`,
+    ),
+    retryAfterSeconds,
+  } satisfies ServiceError;
+};
+
+const recordGuestSubmission = (): void => {
+  guestSubmissionTimes.push(Date.now());
+};
+
+const generateClaimToken = (): string => {
+  const cryptoApi = typeof globalThis.crypto !== 'undefined' ? globalThis.crypto : undefined;
+  if (cryptoApi && typeof cryptoApi.getRandomValues === 'function') {
+    const bytes = cryptoApi.getRandomValues(new Uint8Array(24));
+    return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  }
+  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`;
+};
+
+/** SHA-256 when the browser offers it (secure contexts). The fallback is for the mock only. */
+const hashToken = async (token: string): Promise<string> => {
+  const subtle = typeof globalThis.crypto !== 'undefined' ? globalThis.crypto.subtle : undefined;
+  if (subtle) {
+    const digest = await subtle.digest('SHA-256', new TextEncoder().encode(token));
+    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  }
+
+  let hash = 5381;
+  for (let index = 0; index < token.length; index += 1) {
+    hash = ((hash << 5) + hash + token.charCodeAt(index)) | 0;
+  }
+  return `weak-${hash}`;
+};
+
 const findStoredReport = (reportId: string): StoredReport => {
   const stored = reportsStore.find((item) => item.id === reportId);
   if (!stored) {
@@ -184,7 +294,10 @@ const readFileAsDataUrl = (file: File): Promise<string> =>
 const compareReports = (a: StoredReport, b: StoredReport, field: ReportSortField): number => {
   switch (field) {
     case 'priority':
-      return PRIORITY_WEIGHT[a.priority] - PRIORITY_WEIGHT[b.priority];
+      return (
+        (a.priority === null ? 0 : PRIORITY_WEIGHT[a.priority]) -
+        (b.priority === null ? 0 : PRIORITY_WEIGHT[b.priority])
+      );
     case 'status':
       return STATUS_WEIGHT[a.status] - STATUS_WEIGHT[b.status];
     case 'updatedAt':
@@ -254,15 +367,54 @@ const toPerson = (userId: string, viewer: ReportViewer): ReportPerson => {
   };
 };
 
-const toTimelineEntry = (entry: StoredTimelineEntry, viewer: ReportViewer): ReportTimelineEntry => ({
+/** The person shown for a report sent without an account. No name, no email, no id. */
+const anonymousPerson = (): ReportPerson => ({
+  id: null,
+  displayName: 'Anonymous guest',
+  role: 'student',
+  email: null,
+  isMasked: true,
+  isAnonymous: true,
+});
+
+/**
+ * Guest reports stay anonymous for everybody, facilities managers included, even
+ * after an account has claimed them. Only the owner sees their own name.
+ */
+const toReporter = (stored: StoredReport, viewer: ReportViewer): ReportPerson => {
+  if (stored.reporterId === null) return anonymousPerson();
+  if (stored.isAnonymous && stored.reporterId !== viewer.id) return anonymousPerson();
+  return toPerson(stored.reporterId, viewer);
+};
+
+const toActor = (actorId: string, viewer: ReportViewer, stored: StoredReport): ReportPerson => {
+  if (actorId !== GUEST_ACTOR_ID) return toPerson(actorId, viewer);
+  return stored.reporterId !== null && stored.reporterId === viewer.id
+    ? toPerson(stored.reporterId, viewer)
+    : anonymousPerson();
+};
+
+const toTimelineEntry = (
+  entry: StoredTimelineEntry,
+  viewer: ReportViewer,
+  stored: StoredReport,
+): ReportTimelineEntry => ({
   id: entry.id,
   type: entry.type,
   title: entry.title,
   message: entry.message,
   createdAt: entry.createdAt,
-  actor: toPerson(entry.actorId, viewer),
+  actor: toActor(entry.actorId, viewer, stored),
   ...(entry.status ? { status: entry.status } : {}),
 });
+
+/** The note an administrator or technician wrote when resolving, if there is one. */
+const resolutionNoteOf = (stored: StoredReport): string | null => {
+  if (stored.status !== 'resolved') return null;
+  const entry = [...stored.timeline].reverse().find((item) => item.type === 'resolved');
+  if (!entry || entry.message === STATUS_DESCRIPTIONS.resolved) return null;
+  return entry.message;
+};
 
 const toComment = (comment: StoredComment, viewer: ReportViewer): ReportComment => ({
   id: comment.id,
@@ -283,12 +435,14 @@ const toReport = (stored: StoredReport, viewer: ReportViewer): Report => ({
   priority: stored.priority,
   location: { ...stored.location },
   attachments: stored.attachments.map((attachment) => ({ ...attachment })),
-  reporter: toPerson(stored.reporterId, viewer),
+  reporter: toReporter(stored, viewer),
   assignee: stored.assigneeId === null ? null : toPerson(stored.assigneeId, viewer),
-  timeline: stored.timeline.map((entry) => toTimelineEntry(entry, viewer)),
+  timeline: stored.timeline.map((entry) => toTimelineEntry(entry, viewer, stored)),
   comments: stored.comments.map((comment) => toComment(comment, viewer)),
   rejectionReason: stored.rejectionReason,
-  isOwnReport: stored.reporterId === viewer.id,
+  resolutionNote: resolutionNoteOf(stored),
+  isTriaged: stored.isTriaged,
+  isOwnReport: stored.reporterId !== null && stored.reporterId === viewer.id,
   createdAt: stored.createdAt,
   updatedAt: stored.updatedAt,
   resolvedAt: stored.resolvedAt,
@@ -395,6 +549,7 @@ export const getReports = async (
   filters: ReportFilters = {},
 ): Promise<PaginatedResponse<Report>> => {
   await simulateLatency();
+  if (filters.triage === 'untriaged') assertAdmin(viewer);
 
   const {
     scope = 'all',
@@ -403,6 +558,7 @@ export const getReports = async (
     priority = 'all',
     category = 'all',
     buildingId = 'all',
+    triage = 'all',
     sortBy = 'createdAt',
     sortDirection = 'desc',
     page = 1,
@@ -417,6 +573,7 @@ export const getReports = async (
     if (priority !== 'all' && report.priority !== priority) return false;
     if (category !== 'all' && report.category !== category) return false;
     if (buildingId !== 'all' && report.location.buildingId !== buildingId) return false;
+    if (triage === 'untriaged' && report.isTriaged) return false;
 
     if (query) {
       /* The reporter is deliberately not searchable, so a search can never reveal who they are. */
@@ -425,7 +582,7 @@ export const getReports = async (
         report.description,
         report.referenceNumber,
         report.location.room,
-        BUILDING_LABELS[report.location.buildingId],
+        report.location.buildingId === null ? '' : BUILDING_LABELS[report.location.buildingId],
       ]
         .join(' ')
         .toLowerCase();
@@ -537,34 +694,72 @@ export const getAssignableTechnicians = async (viewer: ReportViewer): Promise<As
 /* Public API: writing                                                 */
 /* ------------------------------------------------------------------ */
 
-/**
- * Creates a new report on behalf of the viewer.
- * Throws VALIDATION_ERROR with `fieldErrors` when the payload is invalid.
- */
-export const createReport = async (
-  viewer: ReportViewer,
-  input: CreateReportInput,
-): Promise<Report> => {
-  await simulateLatency();
+/** Who a new report belongs to and who is recorded as the actor of its first timeline entry. */
+interface NewReportOwner {
+  reporterId: string | null;
+  actorId: string;
+  isAnonymous: boolean;
+  claim: StoredGuestClaim | null;
+}
 
-  const fieldErrors = validateCreateReportInput(input);
-  if (Object.keys(fieldErrors).length > 0) {
-    throw createServiceError(
-      'VALIDATION_ERROR',
-      'Please fix the highlighted fields and try again.',
-      fieldErrors,
-    );
-  }
+interface NewReportFields {
+  title: string;
+  description: string;
+  category: StoredReport['category'];
+  priority: StoredReport['priority'];
+  location: StoredReport['location'];
+  attachments: ReportAttachment[];
+  createdMessage: string;
+}
 
-  rememberUser(viewer);
-
+/** Adds a new Pending report, always untriaged, to the in-memory table. */
+const insertNewReport = (fields: NewReportFields, owner: NewReportOwner): StoredReport => {
   const now = new Date();
   const nowIso = now.toISOString();
   const reportId = `rep-${Date.now()}`;
 
-  let attachments: ReportAttachment[];
+  const stored: StoredReport = {
+    id: reportId,
+    referenceNumber: buildNextReferenceNumber(now.getFullYear()),
+    title: fields.title,
+    description: fields.description,
+    category: fields.category,
+    status: 'pending',
+    priority: fields.priority,
+    location: fields.location,
+    attachments: fields.attachments,
+    reporterId: owner.reporterId,
+    isAnonymous: owner.isAnonymous,
+    isTriaged: false,
+    claim: owner.claim,
+    assigneeId: null,
+    timeline: [
+      {
+        id: `tl-${reportId}-1`,
+        type: 'created',
+        title: 'Ticket submitted',
+        message: fields.createdMessage,
+        status: 'pending',
+        createdAt: nowIso,
+        actorId: owner.actorId,
+      },
+    ],
+    comments: [],
+    rejectionReason: null,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    resolvedAt: null,
+  };
+
+  reportsStore = [stored, ...reportsStore];
+  return stored;
+};
+
+const readAttachments = async (input: CreateReportInput): Promise<ReportAttachment[]> => {
+  const nowIso = new Date().toISOString();
+
   try {
-    attachments = await Promise.all(
+    return await Promise.all(
       input.images.map(
         async (image): Promise<ReportAttachment> => ({
           id: `att-${image.id}`,
@@ -579,49 +774,342 @@ export const createReport = async (
   } catch {
     throw createServiceError('UNKNOWN', 'One of the images could not be processed. Try again.');
   }
+};
 
-  const stored: StoredReport = {
-    id: reportId,
-    referenceNumber: buildNextReferenceNumber(now.getFullYear()),
-    title: input.title.trim(),
-    description: input.description.trim(),
-    category: input.category,
-    status: 'pending',
-    priority: input.priority,
-    location: {
-      buildingId: input.location.buildingId,
-      floor: input.location.floor,
-      room: input.location.room.trim(),
-    },
-    attachments,
+const assertValidCreateInput = (input: CreateReportInput): void => {
+  const fieldErrors = validateCreateReportInput(input);
+  if (Object.keys(fieldErrors).length > 0) {
+    throw createServiceError(
+      'VALIDATION_ERROR',
+      'Please fix the highlighted fields and try again.',
+      fieldErrors,
+    );
+  }
+};
+
+const toFullReportFields = (input: CreateReportInput, attachments: ReportAttachment[]): NewReportFields => ({
+  title: input.title.trim(),
+  description: input.description.trim(),
+  category: input.category,
+  priority: input.priority,
+  location: {
+    buildingId: input.location.buildingId,
+    floor: input.location.floor,
+    room: input.location.room.trim(),
+  },
+  attachments,
+  createdMessage: 'Issue ticket was registered in the EngiCare portal.',
+});
+
+/**
+ * Creates a new report on behalf of the viewer.
+ * Throws VALIDATION_ERROR with `fieldErrors` when the payload is invalid.
+ */
+export const createReport = async (
+  viewer: ReportViewer,
+  input: CreateReportInput,
+): Promise<Report> => {
+  await simulateLatency();
+  assertValidCreateInput(input);
+
+  rememberUser(viewer);
+
+  const attachments = await readAttachments(input);
+  const stored = insertNewReport(toFullReportFields(input, attachments), {
     reporterId: viewer.id,
-    assigneeId: null,
-    timeline: [
-      {
-        id: `tl-${reportId}-1`,
-        type: 'created',
-        title: 'Ticket submitted',
-        message: 'Issue ticket was registered in the EngiCare portal.',
-        status: 'pending',
-        createdAt: nowIso,
-        actorId: viewer.id,
+    actorId: viewer.id,
+    isAnonymous: false,
+    claim: null,
+  });
+
+  return toReport(stored, viewer);
+};
+
+/* ------------------------------------------------------------------ */
+/* Public API: guest reporting                                         */
+/* ------------------------------------------------------------------ */
+
+/** Builds the guest ownership data (token hash, expiry, claim state) and the token to hand to the guest. */
+const issueGuestClaim = async (): Promise<{ token: string; owner: NewReportOwner }> => {
+  const token = generateClaimToken();
+
+  return {
+    token,
+    owner: {
+      reporterId: null,
+      actorId: GUEST_ACTOR_ID,
+      isAnonymous: true,
+      claim: {
+        tokenHash: await hashToken(token),
+        expiresAt: new Date(Date.now() + GUEST_CLAIM_TTL_MS).toISOString(),
+        claimedAt: null,
+        claimedById: null,
       },
-    ],
-    comments: [],
-    rejectionReason: null,
-    createdAt: nowIso,
-    updatedAt: nowIso,
-    resolvedAt: null,
+    },
+  };
+};
+
+/**
+ * Accepts a full report from a signed-out guest. The report is anonymous, goes to
+ * the admin queue, and is subject to the guest rate limit (RATE_LIMITED).
+ * The returned claim token lets the guest link it to an account after signing in.
+ */
+export const createGuestReport = async (input: CreateReportInput): Promise<GuestSubmissionResult> => {
+  await simulateLatency();
+  assertValidCreateInput(input);
+  assertGuestWithinLimit();
+
+  const attachments = await readAttachments(input);
+  const { token, owner } = await issueGuestClaim();
+  const stored = insertNewReport(toFullReportFields(input, attachments), owner);
+
+  recordGuestSubmission();
+  return { report: toReport(stored, GUEST_VIEWER), claimToken: token };
+};
+
+/* ------------------------------------------------------------------ */
+/* Public API: Quick Report                                            */
+/* ------------------------------------------------------------------ */
+
+/** Validates the Quick Report form. Keys: whatsWrong, where. Returns an empty object when valid. */
+export const validateQuickReportInput = (input: QuickReportInput): Partial<Record<string, string>> => {
+  const errors: Partial<Record<string, string>> = {};
+  const rules = REPORT_VALIDATION;
+
+  const whatsWrong = input.whatsWrong.trim();
+  if (whatsWrong.length < rules.QUICK_WHAT_MIN_LENGTH) {
+    errors.whatsWrong = `Describe the problem in at least ${rules.QUICK_WHAT_MIN_LENGTH} characters.`;
+  } else if (whatsWrong.length > rules.QUICK_WHAT_MAX_LENGTH) {
+    errors.whatsWrong = `Keep it to ${rules.QUICK_WHAT_MAX_LENGTH} characters or fewer.`;
+  }
+
+  const where = input.where.trim();
+  if (where.length < rules.QUICK_WHERE_MIN_LENGTH) {
+    errors.where = 'Tell us where it is.';
+  } else if (where.length > rules.QUICK_WHERE_MAX_LENGTH) {
+    errors.where = `Keep it to ${rules.QUICK_WHERE_MAX_LENGTH} characters or fewer.`;
+  }
+
+  return errors;
+};
+
+const assertValidQuickInput = (input: QuickReportInput): void => {
+  const fieldErrors = validateQuickReportInput(input);
+  if (Object.keys(fieldErrors).length > 0) {
+    throw createServiceError(
+      'VALIDATION_ERROR',
+      'Please fix the highlighted fields and try again.',
+      fieldErrors,
+    );
+  }
+};
+
+const QUICK_TITLE_MAX_LENGTH = 80;
+
+/** A Quick Report has no title field, so the title is the start of what is wrong. */
+const deriveQuickTitle = (whatsWrong: string): string => {
+  const firstLine = whatsWrong.trim().split(/\r?\n/)[0] ?? '';
+  return firstLine.length <= QUICK_TITLE_MAX_LENGTH
+    ? firstLine
+    : `${firstLine.slice(0, QUICK_TITLE_MAX_LENGTH - 1).trimEnd()}…`;
+};
+
+/** Category and priority stay empty: an administrator fills them in during triage. */
+const toQuickReportFields = (input: QuickReportInput): NewReportFields => ({
+  title: deriveQuickTitle(input.whatsWrong),
+  description: input.whatsWrong.trim(),
+  category: null,
+  priority: null,
+  location: { buildingId: null, floor: null, room: input.where.trim() },
+  attachments: [],
+  createdMessage: 'Quick report was registered in the EngiCare portal.',
+});
+
+/** Creates a Quick Report for a signed-in user. It goes to the same admin queue as a full report. */
+export const createQuickReport = async (
+  viewer: ReportViewer,
+  input: QuickReportInput,
+): Promise<Report> => {
+  await simulateLatency();
+  assertValidQuickInput(input);
+
+  rememberUser(viewer);
+
+  const stored = insertNewReport(toQuickReportFields(input), {
+    reporterId: viewer.id,
+    actorId: viewer.id,
+    isAnonymous: false,
+    claim: null,
+  });
+
+  return toReport(stored, viewer);
+};
+
+/** Creates an anonymous Quick Report for a signed-out guest. Subject to the guest rate limit. */
+export const createGuestQuickReport = async (
+  input: QuickReportInput,
+): Promise<GuestSubmissionResult> => {
+  await simulateLatency();
+  assertValidQuickInput(input);
+  assertGuestWithinLimit();
+
+  const { token, owner } = await issueGuestClaim();
+  const stored = insertNewReport(toQuickReportFields(input), owner);
+
+  recordGuestSubmission();
+  return { report: toReport(stored, GUEST_VIEWER), claimToken: token };
+};
+
+/**
+ * Links a guest report to the signed-in account, using the token the guest received.
+ * The token is private, expires, and works once. The report keeps its anonymous
+ * display for everyone else. Only student, faculty and staff accounts can claim.
+ */
+export const claimGuestReport = async (
+  viewer: ReportViewer,
+  input: ClaimGuestReportInput,
+): Promise<Report> => {
+  await simulateLatency();
+
+  if (canManageReports(viewer)) {
+    throw forbiddenError('Only student, faculty and staff accounts can track a report.');
+  }
+
+  const current = findStoredReport(input.reportId);
+  const claim = current.claim;
+  const invalid = forbiddenError('This link is not valid for this report.');
+
+  if (claim === null || input.token.length === 0) throw invalid;
+  if (claim.tokenHash !== (await hashToken(input.token))) throw invalid;
+
+  if (claim.claimedAt !== null) {
+    throw forbiddenError('This report was already linked to an account.');
+  }
+  if (Date.parse(claim.expiresAt) <= Date.now()) {
+    throw forbiddenError('The link to track this report has expired.');
+  }
+
+  rememberUser(viewer);
+
+  const updated: StoredReport = {
+    ...current,
+    reporterId: viewer.id,
+    claim: { ...claim, claimedAt: new Date().toISOString(), claimedById: viewer.id },
   };
 
-  reportsStore = [stored, ...reportsStore];
-  return toReport(stored, viewer);
+  replaceStoredReport(updated);
+  return toReport(updated, viewer);
+};
+
+/* ------------------------------------------------------------------ */
+/* Public API: recently resolved issues (public, no viewer)            */
+/* ------------------------------------------------------------------ */
+
+/**
+ * A summary that is safe to publish. It is built only from the category and the
+ * building, so it can never contain the reporter, comments, photos, the report's
+ * free text or the resolution note.
+ */
+const buildPublicSummary = (stored: StoredReport): string => {
+  const subject = stored.category === null ? 'Reported issue' : `${CATEGORY_LABELS[stored.category]} issue`;
+  const place =
+    stored.location.buildingId === null ? '' : ` in the ${BUILDING_LABELS[stored.location.buildingId]}`;
+  return `${subject}${place} was fixed and closed.`;
+};
+
+/** The newest resolved issues, newest first. Needs no account and returns no private details. */
+export const getRecentlyResolved = async (limit = 5): Promise<PublicResolvedIssue[]> => {
+  await simulateLatency();
+
+  return reportsStore
+    .filter((report) => report.status === 'resolved' && report.resolvedAt !== null)
+    .sort((a, b) => Date.parse(b.resolvedAt as string) - Date.parse(a.resolvedAt as string))
+    .slice(0, Math.max(1, Math.floor(limit)))
+    .map((report) => ({
+      id: report.id,
+      summary: buildPublicSummary(report),
+      resolvedAt: report.resolvedAt as string,
+    }));
+};
+
+/* ------------------------------------------------------------------ */
+/* Public API: admin triage                                            */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Confirms the category and priority of a report and optionally assigns a technician.
+ * Administrators only. Every change is recorded in the timeline.
+ */
+export const triageReport = async (
+  viewer: ReportViewer,
+  input: TriageReportInput,
+): Promise<Report> => {
+  await simulateLatency();
+  assertAdmin(viewer);
+
+  const fieldErrors: Partial<Record<string, string>> = {};
+  if (!isReportCategory(input.category)) fieldErrors.category = 'Select a category.';
+  if (!isReportPriority(input.priority)) fieldErrors.priority = 'Select a priority.';
+
+  const technician = input.assigneeId === null ? undefined : knownUsers.get(input.assigneeId);
+  if (input.assigneeId !== null && (!technician || technician.role !== 'technician')) {
+    fieldErrors.assigneeId = 'Choose a technician from the list.';
+  }
+
+  if (Object.keys(fieldErrors).length > 0) {
+    throw createServiceError(
+      'VALIDATION_ERROR',
+      'Please fix the highlighted fields and try again.',
+      fieldErrors,
+    );
+  }
+
+  const current = findStoredReport(input.reportId);
+  rememberUser(viewer);
+
+  const nowIso = new Date().toISOString();
+  const stamp = Date.now();
+
+  const timelineEntries: StoredTimelineEntry[] = [
+    {
+      id: `tl-${current.id}-${stamp}-triage`,
+      type: 'triaged',
+      title: 'Triage completed',
+      message: `Category: ${CATEGORY_LABELS[input.category]}. Priority: ${PRIORITY_LABELS[input.priority]}.`,
+      createdAt: nowIso,
+      actorId: viewer.id,
+    },
+  ];
+
+  if (technician && current.assigneeId !== technician.id) {
+    timelineEntries.push({
+      id: `tl-${current.id}-${stamp}-assign`,
+      type: 'assigned',
+      title: 'Assigned to technician',
+      message: `Assigned to ${technician.fullName}.`,
+      createdAt: nowIso,
+      actorId: viewer.id,
+    });
+  }
+
+  const updated: StoredReport = {
+    ...current,
+    category: input.category,
+    priority: input.priority,
+    isTriaged: true,
+    assigneeId: technician ? technician.id : current.assigneeId,
+    timeline: [...current.timeline, ...timelineEntries],
+    updatedAt: nowIso,
+  };
+
+  replaceStoredReport(updated);
+  return toReport(updated, viewer);
 };
 
 /**
  * Changes the status of a report and adds an entry to its timeline.
  * Facilities managers only. Only the transitions listed in STATUS_TRANSITIONS
- * are allowed, and rejecting a report requires a written reason.
+ * are allowed, and resolving or rejecting a report requires a written note.
  */
 export const updateReportStatus = async (
   viewer: ReportViewer,
@@ -663,9 +1151,16 @@ export const updateReportStatus = async (
   }
 
   if (STATUSES_REQUIRING_NOTE.includes(input.status) && note.length === 0) {
-    throw createServiceError('VALIDATION_ERROR', 'A reason is required for this status.', {
-      note: 'Write the reason so the reporter understands the decision.',
-    });
+    const isResolving = input.status === 'resolved';
+    throw createServiceError(
+      'VALIDATION_ERROR',
+      isResolving ? 'A resolution note is required to resolve a report.' : 'A reason is required for this status.',
+      {
+        note: isResolving
+          ? 'Write a short note about what was done, so the reporter knows how it was fixed.'
+          : 'Write the reason so the reporter understands the decision.',
+      },
+    );
   }
 
   rememberUser(viewer);
@@ -820,11 +1315,18 @@ export const reportsService = {
   getReportById,
   getReportStats,
   getAssignableTechnicians,
+  getRecentlyResolved,
   createReport,
+  createGuestReport,
+  createQuickReport,
+  createGuestQuickReport,
+  claimGuestReport,
+  triageReport,
   updateReportStatus,
   assignReport,
   addComment,
   validateCreateReportInput,
+  validateQuickReportInput,
   validateCommentMessage,
   canCommentOnReport,
-} as const;
+} as const;

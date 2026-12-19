@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { Loader2 } from 'lucide-react';
+import { CircleAlert, CircleCheck, Loader2, X } from 'lucide-react';
 
 import AppLayout from './components/layout/AppLayout';
 import type { NavKey } from './components/layout/Sidebar';
@@ -14,8 +14,10 @@ import ReportDetailsPage from './pages/ReportDetailsPage';
 import SubmitReportPage from './pages/SubmitReportPage';
 import TrackReportsPage from './pages/TrackReportsPage';
 import type { ReportListPreset } from './pages/TrackReportsPage';
-import { getReportStats } from './services/reports.service';
-import type { ReportScope } from './types/report.types';
+import GuestPortalPage from './pages/GuestPortalPage';
+import TriageQueuePage from './pages/TriageQueuePage';
+import { claimGuestReport, getReportStats, toServiceError } from './services/reports.service';
+import type { GuestReportClaim, ReportScope } from './types/report.types';
 
 /* ------------------------------------------------------------------ */
 /* Navigation model                                                    */
@@ -33,11 +35,12 @@ interface ListView {
   search?: string;
 }
 
-type BackTarget = { name: 'dashboard' } | ListView;
+type BackTarget = { name: 'dashboard' } | { name: 'triage' } | ListView;
 
 type View =
   | { name: 'dashboard' }
   | { name: 'submit' }
+  | { name: 'triage' }
   | ListView
   | { name: 'details'; reportId: string; backTo: BackTarget };
 
@@ -66,15 +69,26 @@ function LoadingScreen() {
 
 interface AuthenticatedAppProps {
   onSignedOut: () => void;
+  /** A guest report to link to this account, from "Sign in to track this report". */
+  pendingClaim: GuestReportClaim | null;
+  /** Called once the claim was tried, so the one-time token is not kept any longer. */
+  onClaimHandled: () => void;
 }
 
-function AuthenticatedApp({ onSignedOut }: AuthenticatedAppProps) {
+interface ClaimNotice {
+  tone: 'success' | 'error';
+  message: string;
+}
+
+function AuthenticatedApp({ onSignedOut, pendingClaim, onClaimHandled }: AuthenticatedAppProps) {
   const user = useCurrentUser();
   const { isAdmin, logout } = useAuth();
 
   const [view, setView] = useState<View>({ name: 'dashboard' });
   const [openCount, setOpenCount] = useState<number | undefined>(undefined);
   const listInstanceRef = useRef(0);
+  const claimStartedRef = useRef(false);
+  const [claimNotice, setClaimNotice] = useState<ClaimNotice | null>(null);
 
   /* Open reports = pending + under review + in progress. Shown as a sidebar badge. */
   const fetchOpenCount = useCallback(
@@ -116,9 +130,56 @@ function AuthenticatedApp({ onSignedOut }: AuthenticatedAppProps) {
     window.scrollTo({ top: 0, left: 0 });
   };
 
+  /*
+   * Links the guest report this person just sent to their account, then opens it.
+   * The token works once, so the attempt is made only once (a ref also survives the
+   * double effect run of React StrictMode in development).
+   */
+  useEffect(() => {
+    if (pendingClaim === null || claimStartedRef.current) return;
+    claimStartedRef.current = true;
+
+    const link = async () => {
+      if (isAdmin) {
+        setClaimNotice({
+          tone: 'error',
+          message: `Report ${pendingClaim.referenceNumber} was sent as a guest. Only student, faculty and staff accounts can track a report.`,
+        });
+        onClaimHandled();
+        return;
+      }
+
+      try {
+        const claimed = await claimGuestReport(user, {
+          reportId: pendingClaim.reportId,
+          token: pendingClaim.token,
+        });
+        setClaimNotice({
+          tone: 'success',
+          message: `Report ${claimed.referenceNumber} is now linked to your account. It still shows as anonymous to other people.`,
+        });
+        void refreshCounts();
+        listInstanceRef.current += 1;
+        setView({
+          name: 'details',
+          reportId: claimed.id,
+          backTo: { name: 'mine', instance: listInstanceRef.current },
+        });
+      } catch (error) {
+        setClaimNotice({ tone: 'error', message: toServiceError(error).message });
+      } finally {
+        onClaimHandled();
+      }
+    };
+
+    void link();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const handleSidebarNavigate = (key: NavKey) => {
     if (key === 'dashboard') navigate({ name: 'dashboard' });
     else if (key === 'submit') navigate({ name: 'submit' });
+    else if (key === 'triage') navigate({ name: 'triage' });
     else navigate(createListView(key));
   };
 
@@ -128,7 +189,10 @@ function AuthenticatedApp({ onSignedOut }: AuthenticatedAppProps) {
 
   const openReport = (reportId: string) => {
     /* "Back" returns to the list the user came from, with the same filters. */
-    const backTo: BackTarget = view.name === 'feed' || view.name === 'mine' ? view : { name: 'dashboard' };
+    const backTo: BackTarget =
+      view.name === 'feed' || view.name === 'mine' || view.name === 'triage'
+        ? view
+        : { name: 'dashboard' };
     navigate({ name: 'details', reportId, backTo });
   };
 
@@ -152,6 +216,10 @@ function AuthenticatedApp({ onSignedOut }: AuthenticatedAppProps) {
     case 'submit':
       title = 'Report an issue';
       subtitle = 'Report a maintenance or safety issue in the faculty';
+      break;
+    case 'triage':
+      title = 'Triage queue';
+      subtitle = 'Confirm the category and priority of new reports and assign a technician';
       break;
     case 'mine':
       title = 'My reports';
@@ -181,6 +249,19 @@ function AuthenticatedApp({ onSignedOut }: AuthenticatedAppProps) {
             onViewReport={openReport}
             onViewList={openList}
             onNewReport={() => navigate({ name: 'submit' })}
+            onReportCreated={() => {
+              void refreshCounts();
+            }}
+          />
+        );
+
+      case 'triage':
+        return (
+          <TriageQueuePage
+            onViewReport={openReport}
+            onReportChanged={() => {
+              void refreshCounts();
+            }}
           />
         );
 
@@ -228,7 +309,9 @@ function AuthenticatedApp({ onSignedOut }: AuthenticatedAppProps) {
                 ? 'Back to dashboard'
                 : view.backTo.name === 'mine'
                   ? 'Back to my reports'
-                  : 'Back to reports'
+                  : view.backTo.name === 'triage'
+                    ? 'Back to triage queue'
+                    : 'Back to reports'
             }
             onBack={() => navigate(view.backTo)}
             onReportChanged={() => {
@@ -261,6 +344,37 @@ function AuthenticatedApp({ onSignedOut }: AuthenticatedAppProps) {
         isAdmin || view.name === 'submit' ? undefined : () => navigate({ name: 'submit' })
       }
     >
+      {claimNotice && (
+        <div
+          role={claimNotice.tone === 'error' ? 'alert' : 'status'}
+          className={`mb-6 flex items-start gap-3 rounded-xl border p-4 ${
+            claimNotice.tone === 'error'
+              ? 'border-[#d97706]/30 bg-[#fef3c7]'
+              : 'border-[#16a34a]/30 bg-[#dcfce7]'
+          }`}
+        >
+          {claimNotice.tone === 'error' ? (
+            <CircleAlert className="mt-0.5 shrink-0 text-[#d97706]" size={20} aria-hidden="true" />
+          ) : (
+            <CircleCheck className="mt-0.5 shrink-0 text-[#16a34a]" size={20} aria-hidden="true" />
+          )}
+          <p
+            className={`flex-1 text-sm font-medium ${
+              claimNotice.tone === 'error' ? 'text-[#92400e]' : 'text-[#166534]'
+            }`}
+          >
+            {claimNotice.message}
+          </p>
+          <button
+            type="button"
+            onClick={() => setClaimNotice(null)}
+            aria-label="Dismiss message"
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-slate-600 transition-colors hover:bg-black/5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563eb]"
+          >
+            <X size={14} aria-hidden="true" />
+          </button>
+        </div>
+      )}
       {renderPage()}
     </AppLayout>
   );
@@ -272,22 +386,53 @@ function AuthenticatedApp({ onSignedOut }: AuthenticatedAppProps) {
 
 function AppContent() {
   const { status, user } = useAuth();
-  const [authView, setAuthView] = useState<'login' | 'register'>('login');
+  const [authView, setAuthView] = useState<'login' | 'register' | 'guest'>('login');
+  /** The guest report to link after the next sign-in. Kept in memory only. */
+  const [pendingClaim, setPendingClaim] = useState<GuestReportClaim | null>(null);
 
   if (status === 'loading') {
     return <LoadingScreen />;
   }
 
   if (status === 'unauthenticated' || user === null) {
-    return authView === 'register' ? (
-      <RegisterPage onBackToLogin={() => setAuthView('login')} />
-    ) : (
-      <LoginPage onRegister={() => setAuthView('register')} />
+    if (authView === 'register') {
+      return <RegisterPage onBackToLogin={() => setAuthView('login')} />;
+    }
+
+    if (authView === 'guest') {
+      return (
+        <GuestPortalPage
+          onSignIn={() => setAuthView('login')}
+          onSignInToTrack={(claim) => {
+            setPendingClaim(claim);
+            setAuthView('login');
+          }}
+        />
+      );
+    }
+
+    return (
+      <LoginPage
+        onRegister={() => setAuthView('register')}
+        onContinueAsGuest={() => setAuthView('guest')}
+        trackNotice={
+          pendingClaim
+            ? `Sign in or register to track report ${pendingClaim.referenceNumber}.`
+            : null
+        }
+      />
     );
   }
 
   /* `key` makes sure nothing from a previous user survives a change of account. */
-  return <AuthenticatedApp key={user.id} onSignedOut={() => setAuthView('login')} />;
+  return (
+    <AuthenticatedApp
+      key={user.id}
+      onSignedOut={() => setAuthView('login')}
+      pendingClaim={pendingClaim}
+      onClaimHandled={() => setPendingClaim(null)}
+    />
+  );
 }
 
 export default function App() {
