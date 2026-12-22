@@ -29,6 +29,41 @@ with Retry-After, and acceptance after the oldest request expires.
 
 ## Deployment checks
 
+1. Run `security/inspect_access.sql` against the intended database before
+   changing anything. A null relkind means an expected object is absent.
+   The report shows grants independently of RLS. Check exposed views,
+   functions, custom roles and default privileges separately.
+2. Compare the inventory with V1–V4. Do not replay migrations over existing
+   objects. Check legacy uppercase roles and statuses with the team before
+   conversion. The backend compares lower-case values. V4 preserves old
+   values and leaves old timeline messages and room mappings unresolved.
+3. Only for a deployment that uses Spring Boot as the sole data gateway,
+   review `security/backend_access.sql` after V4. It revokes direct access
+   for PUBLIC, anon, authenticated and service_role on the named objects.
+   Check for existing consumers first. Use an existing dedicated, unprivileged
+   JDBC login. The script neither creates a login nor sets credentials.
+   It refuses existing policies and must not be rerun blindly.
+4. Test on a disposable copy first. In one transaction set the custom setting
+   `engicare.backend_role` locally to the verified JDBC role name, then run
+   the access script in the same session. Inspect access again before commit.
+   Roll back if the result differs from the reviewed plan. Capture existing
+   grants and policies for recovery before applying to a persistent database.
+5. The application role can read all application rows. Spring Boot must
+   enforce user permissions, token verification and anonymous display.
+   Do not give this role to clients. The old attachment table remains
+   inaccessible to this role. The legacy reference sequence is unused by
+   Spring Boot, which provides reference numbers explicitly.
+
+## Local verification
+
+Run `psql -X -f tests/backend_access_tests.sql` from Database against a
+fresh disposable cluster with permission to create test roles. Never run
+the fixture script against Supabase. It creates simulated API roles,
+checks backend writes and tests RLS after an accidental grant, then rolls
+back. These checks do not exercise the Spring Boot HTTP endpoints.
+
+## Integration risks
+
 - Keep Hibernate create-drop confined to disposable development data. Apply
   migrations before validating the mappings against persistent PostgreSQL.
 - The public repository query currently projects resolutionNote. The team
