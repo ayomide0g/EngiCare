@@ -29,6 +29,17 @@ with Retry-After, and acceptance after the oldest request expires.
 
 ## Deployment checks
 
+For a first-time setup on the reviewed EngiCare V4 project, use
+`deployment/supabase_backend_access_apply.sql` once **instead of** the
+generic access script in steps 3–4. It creates engicare_backend without
+a password and applies the role grants atomically. Review the impact on
+other consumers first. It rejects existing roles and policies. It permits
+the automatic creator membership only when it grants neither SET nor INHERIT.
+Verify using `security/verify_backend_access.sql`. Set the password separately
+from an authenticated administrative psql session using
+`\password engicare_backend`. Never commit credentials. Set Hibernate
+to validate and disable startup schema initialization before connecting.
+
 1. Run `security/inspect_access.sql` against the intended database before
    changing anything. A null relkind means an expected object is absent.
    The report shows grants independently of RLS. Check exposed views,

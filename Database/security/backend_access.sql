@@ -15,7 +15,12 @@ BEGIN
     WHERE rolname = backend AND rolcanlogin AND NOT rolsuper AND NOT rolbypassrls
       AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolreplication;
     IF app_oid IS NULL OR backend IN ('anon','authenticated','service_role','authenticator','postgres',current_user)
-       OR EXISTS (SELECT FROM pg_catalog.pg_auth_members WHERE member=app_oid OR roleid=app_oid)
+       -- PostgreSQL 16+ can grant the creator ADMIN without SET or INHERIT.
+       OR EXISTS (SELECT FROM pg_catalog.pg_auth_members m WHERE member=app_oid
+           OR (roleid=app_oid AND NOT (
+               member=current_user::regrole AND admin_option
+               AND (to_jsonb(m)->>'set_option')::boolean IS FALSE
+               AND (to_jsonb(m)->>'inherit_option')::boolean IS FALSE)))
        OR has_schema_privilege(app_oid, 'public', 'CREATE') THEN
         RAISE EXCEPTION 'Select a dedicated unprivileged backend login with no role memberships';
     END IF;
